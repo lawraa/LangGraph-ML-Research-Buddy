@@ -1,0 +1,215 @@
+# LangGraph ML Experiment & Code Review Agent
+
+A production-style **LangGraph** agent that reads an ML/RL experiment repo
+(code + training logs + paper draft / README) and produces an engineering /
+research review with citations, issue detection, a reward-hacking audit, and a
+human-in-the-loop approval checkpoint.
+
+This is not a chatbot. It is a stateful multi-agent workflow that demonstrates
+the LangGraph features companies actually care about:
+
+| LangGraph feature              | Where it's used                                      |
+| ------------------------------ | ---------------------------------------------------- |
+| `StateGraph` + typed state     | `agent/state.py`, `agent/graph.py`                   |
+| Conditional edges              | route on missing logs, severe issues, critic verdict |
+| Tool calling                   | `agent/tools/` (repo + CSV log tools)                |
+| Multi-agent workflow           | planner / log analyst / claim checker / RH auditor / critic / writer |
+| Checkpointing & durable exec   | `SqliteSaver` in `agent/graph.py`                    |
+| Human-in-the-loop              | `interrupt()` in `agent/nodes/human_review.py`       |
+| Retry / reflection loop        | critic → claim_checker loop (bounded)                |
+| Structured outputs             | Pydantic models in every analyst node                |
+| Streaming progress updates     | `cli.py` and `/review/.../stream` SSE endpoint       |
+
+## Architecture
+
+```
+            ┌──────────┐
+            │ planner  │
+            └────┬─────┘
+                 ▼
+          ┌─────────────┐
+          │ repo_reader │
+          └──────┬──────┘
+                 │ (conditional: has logs?)
+        ┌────────┴────────┐
+        ▼                 ▼
+ ┌──────────────┐    ┌──────────────┐
+ │ log_analyzer │    │ claim_checker │◀──────────┐
+ └──────┬───────┘    └──────┬───────┘            │
+        └─────► claim_checker                    │
+                       ▼                         │
+            ┌─────────────────────────┐          │
+            │ reward_hacking_auditor  │          │
+            └────────────┬────────────┘          │
+                         ▼                       │
+                   ┌──────────┐                  │
+                   │  critic  │──── needs more ──┘
+                   └────┬─────┘
+                        ▼
+              ┌──────────────────┐
+              │  human_review    │  ← interrupt()
+              └────┬──────┬──────┘
+       approved   │      │  edit            reject ──► END
+                  ▼      └─► critic
+          ┌──────────────┐
+          │ final_report │ ──► END
+          └──────────────┘
+```
+
+## Setup
+
+```bash
+# 1. Install
+python3 -m venv .venv && source .venv/bin/activate   # optional
+pip install -r requirements.txt
+
+# 2. Configure
+cp .env.example .env
+# edit .env and set ANTHROPIC_API_KEY (or OPENAI_API_KEY — see below)
+```
+
+### Switching LLM providers
+
+The agent supports both **Anthropic** and **OpenAI** (and any OpenAI-compatible
+endpoint — Azure OpenAI, Together, Groq, OpenRouter, local vLLM, etc.).
+Set `LLM_PROVIDER` in your `.env`:
+
+```ini
+# Anthropic (default)
+LLM_PROVIDER=anthropic
+ANTHROPIC_API_KEY=sk-ant-...
+ANTHROPIC_MODEL=claude-sonnet-4-5
+
+# OpenAI
+LLM_PROVIDER=openai
+OPENAI_API_KEY=sk-...
+OPENAI_MODEL=gpt-4o-mini
+# Optional override for OpenAI-compatible endpoints:
+# OPENAI_BASE_URL=https://api.together.xyz/v1
+```
+
+No other code changes are required — both providers go through `agent/llm.py`
+and expose the same `.invoke()` / `.with_structured_output()` interface.
+
+## Run on the included sample experiment
+
+The repo ships with a fake but realistic experiment in
+`sample_data/example_experiment/` containing:
+
+- a paper/README that claims "100% success rate", "25% sample efficiency gain",
+  trained with a **single seed**
+- a `train.py` with a reward-shaping function that is **unbounded** (textbook
+  reward-hacking risk)
+- a `results.csv` where `mean_reward` explodes while `episode_length` collapses
+  (a typical reward-hacking footprint)
+
+```bash
+python cli.py \
+    --repo sample_data/example_experiment \
+    --request "Review this RL experiment for reward hacking, unsupported claims, unstable runs, and missing baselines." \
+    --thread demo-001
+```
+
+You'll see streaming node updates. When severe issues are found, the run pauses
+at the `human_review` node and prints something like:
+
+```
+=== HUMAN REVIEW REQUIRED ===
+{
+  "stage": "human_review",
+  "summary": "Found 6 total issues (4 severe).",
+  "issues": [ ... ],
+  "question": "Approve final report? Reply with one of: approved / edit / reject"
+}
+=============================
+Decision [approved / edit / reject] (default: approved):
+```
+
+Pick `approved` to generate the final report, `edit` to run another critic
+pass with extra feedback, or `reject` to stop here.
+
+### Resume an interrupted run
+
+The graph is checkpointed in `checkpoints.sqlite`. If you kill the process or
+disconnect, just re-run with the same `--thread`:
+
+```bash
+python cli.py --repo sample_data/example_experiment --thread demo-001
+# [resuming thread demo-001 at: ('human_review',)]
+```
+
+## Run as a FastAPI service
+
+```bash
+uvicorn api.server:app --reload --port 8000
+```
+
+Endpoints:
+
+| Method | Path                              | Purpose                                  |
+| ------ | --------------------------------- | ---------------------------------------- |
+| POST   | `/review`                         | start a new review                       |
+| GET    | `/review/{thread_id}/state`       | inspect current state + pending interrupt |
+| POST   | `/review/{thread_id}/approve`     | submit human-review decision, resume     |
+| GET    | `/review/{thread_id}/stream`      | SSE replay of checkpoint history         |
+
+Example:
+
+```bash
+curl -X POST http://localhost:8000/review \
+  -H 'content-type: application/json' \
+  -d '{"repo_path": "sample_data/example_experiment"}'
+# -> {"thread_id": "run-ab12cd34", "interrupted": true, ...}
+
+curl http://localhost:8000/review/run-ab12cd34/state | jq
+
+curl -X POST http://localhost:8000/review/run-ab12cd34/approve \
+  -H 'content-type: application/json' \
+  -d '{"status": "approved"}'
+# -> {"interrupted": false, "final_report": "# Experiment Review\n..."}
+```
+
+## Use it on your own repo
+
+```bash
+python cli.py \
+    --repo /path/to/your/experiment \
+    --request "Audit this experiment for X, Y, Z" \
+    --thread my-real-run
+```
+
+The agent expects to find one or more of: `.md` / `.tex` papers or READMEs,
+`.csv` training logs, and Python source. It will gracefully skip any kind that
+isn't present.
+
+## What the planted sample is designed to surface
+
+Run the demo and the agent should flag, in order of severity:
+
+1. **Reward hacking risk** — `triggered_correction` adds an unbounded bonus
+   when advantage exceeds a threshold; the policy can learn to inflate value
+   estimates to harvest it. The CSV shows reward exploding from ~200 to ~480
+   while `episode_length` collapses from ~170 to ~25 — classic specification
+   gaming.
+2. **Single-seed claim** — paper claims "100% success rate" and "25% sample
+   efficiency gain" from one seed (seed=42).
+3. **Unfair baseline** — vanilla PPO with no tuning compared against a tuned
+   TC-PPO.
+4. **No variance reporting** — only one CSV; std across runs is unknown.
+
+## Layout
+
+```
+agent/
+  state.py            # TypedDict AgentState + Pydantic schemas
+  graph.py            # StateGraph wiring + SqliteSaver helper
+  llm.py              # ChatAnthropic factory
+  nodes/              # one file per graph node
+  tools/              # @tool-decorated file + CSV utilities
+api/
+  server.py           # FastAPI surface for the same graph
+sample_data/
+  example_experiment/ # fake repo with planted issues
+cli.py                # streaming CLI w/ HITL prompt + resume
+requirements.txt
+```
