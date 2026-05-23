@@ -7,6 +7,12 @@ Usage:
 
 If the graph pauses for human review you'll be prompted interactively. You can
 also resume a previous run by re-running with the same --thread argument.
+
+After the run finishes, a trace is written to:
+    traces/<thread_id>/trace.json    machine-readable prompt+response log
+    traces/<thread_id>/report.md     human-readable report w/ mermaid + prompts
+    traces/<thread_id>/graph.mmd     raw mermaid diagram source
+    traces/<thread_id>/graph.png     PNG of the diagram (best-effort)
 """
 from __future__ import annotations
 
@@ -22,6 +28,7 @@ from langgraph.types import Command
 
 from agent.graph import build_graph, sqlite_checkpointer
 from agent.llm import required_api_key_env
+from agent.tracing import TraceRecorder
 
 
 def _print_event(event: dict) -> None:
@@ -46,10 +53,6 @@ def _prompt_human(interrupt_payload) -> dict:
 
 
 def _stream_until_pause(graph, stream_input, config):
-    """Stream events until the graph either ends or hits an interrupt.
-
-    Returns the interrupt payload if paused, else None.
-    """
     interrupt_payload = None
     for event in graph.stream(stream_input, config=config, stream_mode="updates"):
         if "__interrupt__" in event:
@@ -59,17 +62,18 @@ def _stream_until_pause(graph, stream_input, config):
     return interrupt_payload
 
 
-def run(repo: str, request: str, thread_id: str, db_path: str) -> None:
+def run(repo: str, request: str, thread_id: str, db_path: str, trace_root: Path) -> None:
+    recorder = TraceRecorder(thread_id=thread_id)
     with sqlite_checkpointer(db_path) as cp:
         graph = build_graph(checkpointer=cp)
-        config = {"configurable": {"thread_id": thread_id}}
+        config = {
+            "configurable": {"thread_id": thread_id},
+            "callbacks": [recorder],
+        }
 
         snapshot = graph.get_state(config)
         if snapshot.next:
             print(f"[resuming thread {thread_id} at: {snapshot.next}]", file=sys.stderr)
-            stream_input = None  # placeholder; we'll resume with a Command below
-            # If resuming directly into a paused interrupt, we need user input first.
-            # Pull the pending interrupt from the snapshot if present.
             if snapshot.tasks and any(t.interrupts for t in snapshot.tasks):
                 interrupts = [i for t in snapshot.tasks for i in t.interrupts]
                 resume_value = _prompt_human(interrupts)
@@ -92,7 +96,15 @@ def run(repo: str, request: str, thread_id: str, db_path: str) -> None:
             resume_value = _prompt_human(interrupt_payload)
             stream_input = Command(resume=resume_value)
 
-        final_state = graph.get_state(config).values
+        final_state = dict(graph.get_state(config).values)
+
+        # --- write trace artifacts ---
+        out_dir = trace_root / thread_id
+        artifacts = recorder.write(out_dir, graph=graph, final_state=final_state)
+        print("\n[trace written]", file=sys.stderr)
+        for name, p in artifacts.items():
+            print(f"  - {name}: {p}", file=sys.stderr)
+
         report = final_state.get("final_report")
         if report:
             print("\n" + "=" * 72)
@@ -114,10 +126,11 @@ def main():
     )
     p.add_argument("--thread", default=None, help="Thread id for checkpointing (auto if omitted)")
     p.add_argument("--db", default=os.environ.get("CHECKPOINT_DB", "checkpoints.sqlite"))
+    p.add_argument("--trace-dir", default="traces", help="Directory to write trace artifacts into")
     args = p.parse_args()
 
     key_env = required_api_key_env()
-    if not os.environ.get(key_env):
+    if key_env and not os.environ.get(key_env):
         provider = os.environ.get("LLM_PROVIDER", "anthropic")
         print(
             f"ERROR: {key_env} not set (LLM_PROVIDER={provider}). "
@@ -127,7 +140,7 @@ def main():
         sys.exit(2)
 
     thread = args.thread or f"run-{uuid.uuid4().hex[:8]}"
-    run(args.repo, args.request, thread, args.db)
+    run(args.repo, args.request, thread, args.db, Path(args.trace_dir))
 
 
 if __name__ == "__main__":
